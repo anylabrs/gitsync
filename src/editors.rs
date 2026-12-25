@@ -25,7 +25,7 @@ pub struct EditorBin {
 impl EditorBin {
     /// 构造启动命令（自动处理 .cmd 包装器）。
     fn command(&self, args: &[String]) -> Command {
-        if self.needs_cmd {
+        let mut c = if self.needs_cmd {
             let mut c = Command::new("cmd.exe");
             c.arg("/c").arg(&self.path).args(args);
             c
@@ -33,7 +33,10 @@ impl EditorBin {
             let mut c = Command::new(&self.path);
             c.args(args);
             c
-        }
+        };
+        // 编辑器本身是界面程序，但 .cmd 包装器要先经过 cmd.exe：别让控制台窗口闪出来。
+        crate::process::no_console(&mut c);
+        c
     }
 }
 

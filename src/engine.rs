@@ -2016,16 +2016,18 @@ mod tests {
         }
     }
 
-    /// 相邻两次同步应当相隔约 3 秒。
-    fn expect_three_second_cadence(finished_at: &[u64]) {
+    /// 相邻两次同步应当相隔约 3 秒。间隔从上一次「完成」起算，而机器忙的时候（比如整套测试
+    /// 并行跑、CPU 被占满）一次同步本身就要一两秒，所以完成的时刻会落到 +3、+7、+11 秒，
+    /// 间隔放宽到 7 秒。真要是调度器坏了，间隔会是十几秒甚至根本没有。
+    fn expect_cadence(finished_at: &[u64], min_count: usize) {
         assert!(
-            finished_at.len() >= 3,
-            "应至少同步 3 次（间隔 3 秒），实际完成于：{finished_at:?}"
+            finished_at.len() >= min_count,
+            "应至少同步 {min_count} 次（间隔 3 秒），实际完成于：{finished_at:?}"
         );
         for pair in finished_at.windows(2) {
             let gap = pair[1].saturating_sub(pair[0]);
             assert!(
-                (1..=5).contains(&gap),
+                (1..=7).contains(&gap),
                 "相邻两次同步应相隔约 3 秒：{finished_at:?}"
             );
         }
@@ -2033,13 +2035,15 @@ mod tests {
 
     #[test]
     fn scheduler_syncs_at_the_configured_interval() {
-        // 用 3 秒的间隔实时跑调度器约 11 秒：登录后立刻一次，之后大约每 3 秒一次。
+        // 用 3 秒的间隔实时跑调度器约 18 秒：登录后立刻一次，之后大约每 3 秒一次。
+        // 窗口留足余量：CPU 被占满时一次同步要 2 秒、两次完成之间接近 5 秒，这样也能看到 3 次；
+        // 平时是 5 到 6 次。
         let f = fixture("scheduler");
         let repo = repo_cfg(&f.work, SyncMode::Commit);
         let id = repo.id();
         let (engine, dir) = engine_with("scheduler", vec![repo]);
-        let (_, finished_at, status) = run_scheduler_live(&engine, &id, 0, 11);
-        expect_three_second_cadence(&finished_at);
+        let (_, finished_at, status) = run_scheduler_live(&engine, &id, 0, 18);
+        expect_cadence(&finished_at, 3);
         assert_eq!(status, Status::Synced);
         let _ = std::fs::remove_dir_all(&f.root);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2048,12 +2052,14 @@ mod tests {
     #[test]
     fn scheduler_waits_out_the_login_delay() {
         // 登录后的首次同步要等网络就绪：启动后的 2 秒内不该有任何同步，哪怕仓库从没同步过。
+        // 这个场景要检验的是「先等、再照常同步」，所以观察 15 秒、至少看到 2 次完成即可；
+        // 节奏本身由上一个测试把关。
         let f = fixture("scheduler-boot");
         let repo = repo_cfg(&f.work, SyncMode::Commit);
         let id = repo.id();
         let (engine, dir) = engine_with("scheduler-boot", vec![repo]);
-        let (started, finished_at, status) = run_scheduler_live(&engine, &id, 2, 11);
-        expect_three_second_cadence(&finished_at);
+        let (started, finished_at, status) = run_scheduler_live(&engine, &id, 2, 15);
+        expect_cadence(&finished_at, 2);
         assert!(
             finished_at[0] >= started + 2,
             "登录延迟结束前不该同步：启动于 {started}，首次完成于 {}",

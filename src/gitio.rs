@@ -102,7 +102,9 @@ fn discover_git() -> PathBuf {
         }
     }
     // 3) 注册表里记录的安装路径。
-    if let Ok(out) = Command::new("reg.exe")
+    let mut reg = Command::new("reg.exe");
+    crate::process::no_console(&mut reg);
+    if let Ok(out) = reg
         .args(["query", r"HKLM\SOFTWARE\GitForWindows", "/v", "InstallPath"])
         .stdin(Stdio::null())
         .output()
@@ -131,6 +133,8 @@ pub fn run_interactive(repo: &Path, args: &[&str], timeout: Duration) -> Result<
 
 fn run_opts(repo: &Path, args: &[&str], timeout: Duration, interactive: bool) -> Result<Outcome, Fail> {
     let mut cmd = Command::new(git_exe());
+    // 没有控制台的界面程序启动 git 会闪出一个黑色窗口，每次调用都会。
+    crate::process::no_console(&mut cmd);
     cmd.args(args)
         .current_dir(repo)
         .stdin(Stdio::null())

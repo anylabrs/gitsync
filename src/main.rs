@@ -11,6 +11,7 @@ mod editors;
 mod engine;
 mod gitio;
 mod log;
+mod process;
 mod scheduler;
 #[cfg(windows)]
 mod session_hook;
