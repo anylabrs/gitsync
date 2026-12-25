@@ -263,6 +263,40 @@ pub fn app_icon(state: IconState, size: u32) -> Bitmap {
     Bitmap::from_rgba(size, size, app_icon_rgba(state, size)).expect("icon")
 }
 
+/// 某个仓库的分支列表最近一次读取的情况。
+#[derive(Default)]
+struct BranchList {
+    /// 最近一次请求的编号：晚到的旧结果不采纳。
+    generation: u64,
+    /// 最近一次请求的结果还没回来。
+    pending: bool,
+    /// 读到过的最近一次结果；从没读到过时为 None。
+    result: Option<Result<engine::BranchMenu, Attention>>,
+}
+
+/// 在分支菜单里选中的动作。
+enum BranchPick {
+    Switch(String),
+    Stash,
+}
+
+/// 现在能不能切换分支：同步、检查、拉取冲突、未完成的变基期间都不行。
+fn branch_switchable(status: &Status) -> bool {
+    !status.in_progress()
+        && !status.is_conflict()
+        && !matches!(status, Status::Attention(Attention::Rebase))
+}
+
+/// 不能切换时，分支名上悬停给出原因。
+fn branch_locked_hint(status: &Status) -> &'static str {
+    match status {
+        s if s.is_conflict() => "先解决冲突才能切换分支",
+        Status::Attention(Attention::Rebase) => "先完成变基才能切换分支",
+        Status::Checking => "正在检查本地状态，稍等一下",
+        _ => "同步完成后才能切换分支",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 应用
 // ---------------------------------------------------------------------------
@@ -286,6 +320,9 @@ pub struct GitSyncApp {
 
     selected: Option<String>,
     pending_remove: Option<String>,
+    /// 各仓库的分支列表（给切换分支的菜单用），按仓库 id。
+    branch_lists: std::collections::HashMap<String, BranchList>,
+    branch_list_generation: u64,
 
     add: AddDraft,
     add_show: bool,
@@ -335,6 +372,8 @@ impl GitSyncApp {
             opened_exit_window: false,
             selected: None,
             pending_remove: None,
+            branch_lists: std::collections::HashMap::new(),
+            branch_list_generation: 0,
             add: AddDraft::new(SyncMode::Commit),
             add_show: false,
             add_close: false,
@@ -627,6 +666,29 @@ impl GitSyncApp {
                         self.drop_pending.remove(i);
                         self.add_dropped(path, result);
                     }
+                }
+                engine::Event::Branches {
+                    id,
+                    generation,
+                    result,
+                } => {
+                    // 菜单每打开一次就请求一次；只认最近那一次的结果。
+                    if let Some(list) = self.branch_lists.get_mut(&id)
+                        && list.generation == generation
+                    {
+                        list.pending = false;
+                        list.result = Some(result);
+                    }
+                }
+                engine::Event::Switched { id, ok, message } => {
+                    let name = self.repo_name(&id);
+                    self.toasts.push((format!("{name}：{message}"), !ok));
+                }
+                engine::Event::Stashed { id, ok, message } => {
+                    let name = self.repo_name(&id);
+                    self.toasts.push((format!("{name}：{message}"), !ok));
+                    // 工作区变了：缓存的分支列表作废，下次打开现读。
+                    self.branch_lists.remove(&id);
                 }
             }
         }
@@ -945,6 +1007,11 @@ impl GitSyncApp {
                 state::relative_time(state::now().saturating_sub(ts))
             )
         });
+        // 分支名是可以点开的分支菜单；不能切换时和原来一样只是一段文字。
+        let switchable = branch_switchable(&status);
+        let branch_label = branch.clone().unwrap_or_else(|| "HEAD".to_string());
+        // 分支菜单一打开就要现读分支列表；这个标记把「按下」从渲染闭包里带出来。
+        let mut want_branches = false;
 
         ui.column()
             .w_fill()
@@ -979,8 +1046,49 @@ impl GitSyncApp {
                                     .children(|ui| {
                                         ui.text(name).font_medium().truncate();
                                     });
-                                if let Some(b) = branch {
-                                    ui.text(b).mono().text_sm().muted();
+                                if switchable {
+                                    let (_, trigger) = ui
+                                        .row()
+                                        .items_center()
+                                        .gap(3)
+                                        .px(5)
+                                        .py(1)
+                                        .rounded(t.radius)
+                                        .mono()
+                                        .text_sm()
+                                        .muted()
+                                        .hover(|s| s.bg(t.foreground.alpha(0.08)))
+                                        .children_with_response(|ui| {
+                                            // 分支名过长时截断，别把后面的徽章挤出窗口。
+                                            ui.container(Style::default().max_w(160.0).min_w(0.0))
+                                                .children(|ui| {
+                                                    ui.text(&branch_label).truncate();
+                                                });
+                                            ui.icon(IconName::ChevronDown).size(12.0);
+                                        });
+                                    // 菜单在按下的那一刻就开了；松开时再读分支列表，按住不放也只请求一次。
+                                    want_branches |= trigger.clicked();
+                                    ui.tooltip(&trigger, "切换分支");
+                                    let list = self
+                                        .branch_lists
+                                        .get(&id)
+                                        .and_then(|l| l.result.as_ref());
+                                    if let Some(pick) = ui
+                                        .dropdown_menu(&trigger)
+                                        .children(|ui| self.branch_menu(ui, list))
+                                        .flatten()
+                                    {
+                                        match pick {
+                                            BranchPick::Switch(target) => {
+                                                self.engine.switch_branch(&id, &target)
+                                            }
+                                            BranchPick::Stash => self.engine.stash_changes(&id),
+                                        }
+                                    }
+                                } else if let Some(b) = &branch {
+                                    // 悬停说明为什么现在不能切换。
+                                    let label = ui.text(b).mono().text_sm().muted().response();
+                                    ui.tooltip(&label, branch_locked_hint(&status));
                                 }
                                 if snapshot {
                                     ui.badge("快照");
@@ -1006,6 +1114,9 @@ impl GitSyncApp {
                     });
                 if row.hovered() {
                     ui.set_cursor(CursorIcon::Pointer);
+                }
+                if want_branches {
+                    self.load_branches(&id);
                 }
                 if row.clicked() {
                     self.selected = if expanded {
@@ -1162,6 +1273,97 @@ impl GitSyncApp {
                 }
             }
         });
+    }
+
+    /// 请引擎读一遍某仓库的分支列表；上一次的结果还没回来时不重复请求。
+    fn load_branches(&mut self, id: &str) {
+        if self.branch_lists.get(id).is_some_and(|l| l.pending) {
+            return;
+        }
+        self.branch_list_generation += 1;
+        let generation = self.branch_list_generation;
+        let entry = self.branch_lists.entry(id.to_string()).or_default();
+        entry.generation = generation;
+        entry.pending = true;
+        self.engine.load_branches(id, generation);
+    }
+
+    /// 分支菜单的内容。有未提交的改动时分支项全部禁用，只留「贮藏改动」。
+    fn branch_menu(
+        &self,
+        ui: &mut Ui<'_>,
+        list: Option<&Result<engine::BranchMenu, Attention>>,
+    ) -> Option<BranchPick> {
+        let menu = match list {
+            None => {
+                ui.menu_item("正在读取分支…").disabled(true);
+                return None;
+            }
+            Some(Err(att)) => {
+                ui.menu_item(format_args!("读取分支失败：{}", att.text()))
+                    .disabled(true);
+                return None;
+            }
+            Some(Ok(menu)) => menu,
+        };
+        let mut pick = None;
+        if menu.blocked {
+            if menu.can_stash {
+                // 贮藏不碰未跟踪的新文件，所以只对已跟踪文件的改动有用。
+                if ui
+                    .menu_item("贮藏改动（stash）")
+                    .icon(IconName::Archive)
+                    .description("有未提交的改动，先贮藏或提交再切换")
+                    .clicked()
+                {
+                    pick = Some(BranchPick::Stash);
+                }
+            } else {
+                // 只有新文件的快照模式仓库：同步一下就提交成快照了。
+                ui.menu_item("有未提交的新文件").disabled(true).description(
+                    "快照模式会把它们提交成快照：先点「立即同步」，再切换分支",
+                );
+            }
+        }
+        ui.menu_label("本地分支");
+        let (mut locals, mut remotes): (Vec<&gitio::Branch>, Vec<&gitio::Branch>) =
+            (Vec::new(), Vec::new());
+        for b in &menu.branches {
+            if b.remote_only {
+                remotes.push(b);
+            } else {
+                locals.push(b);
+            }
+        }
+        if locals.len() <= 1 && remotes.is_empty() {
+            ui.menu_item("没有其他分支").disabled(true);
+        }
+        for b in locals.drain(..) {
+            if b.current {
+                ui.menu_item(&b.name).checked(true).disabled(true);
+            } else if ui
+                .menu_item(&b.name)
+                .disabled(menu.blocked)
+                .clicked()
+            {
+                pick = Some(BranchPick::Switch(b.name.clone()));
+            }
+        }
+        if !remotes.is_empty() {
+            ui.menu_separator();
+            ui.menu_label("远程分支 · 切换时新建本地分支");
+            for b in remotes.drain(..) {
+                if ui
+                    .menu_item(&b.name)
+                    .icon(IconName::Cloud)
+                    .disabled(menu.blocked)
+                    .clicked()
+                {
+                    pick = Some(BranchPick::Switch(b.name.clone()));
+                }
+            }
+        }
+        pick
     }
 
     fn row_menu(&mut self, ui: &mut Ui<'_>, repo: &RepoConfig, st: &RepoState) {
@@ -1404,6 +1606,7 @@ impl GitSyncApp {
         if confirmed {
             if let Some(id) = self.pending_remove.take() {
                 self.engine.remove_repo(&id);
+                self.branch_lists.remove(&id);
                 self.selected = None;
                 self.toasts.push(("已移除".into(), false));
             }
@@ -1698,21 +1901,130 @@ mod snapshot {
 
     /// 离屏渲染到画面稳定（对话框的淡入淡出等过渡走完）为止。
     fn render(app: &mut GitSyncApp, dark: bool, w: f32, h: f32) -> Offscreen {
+        render_clicking(app, dark, w, h, &[])
+    }
+
+    /// 同 [`render`]；依次在 `clicks` 的每个位置按下、松开一次，菜单这类要点开的东西靠它
+    /// 出现在画面里。两次点击之间把指针挪到标题上，免得截到悬停提示。
+    fn render_clicking(
+        app: &mut GitSyncApp,
+        dark: bool,
+        w: f32,
+        h: f32,
+        clicks: &[(f32, f32)],
+    ) -> Offscreen {
         let mut target = Offscreen::new(w, h, 2.0).expect("offscreen");
         let mut ctx = Context::new(if dark { Theme::dark() } else { Theme::light() });
         ctx.set_locale(Locale::zh_cn());
         // 逐帧推进时间，让过渡走完。
         let start = std::time::Instant::now();
-        for i in 0..12 {
-            ctx.input.time = Some(start + std::time::Duration::from_millis(80 * i));
+        for i in 0..12 + 2 * clicks.len() {
+            ctx.input.time = Some(start + std::time::Duration::from_millis(80 * i as u64));
+            // 第 k 次点击：第 6 + 2k 帧按下，下一帧松开。
+            let press = clicks.iter().enumerate().find_map(|(k, at)| {
+                (i == 6 + 2 * k).then_some((Some(*at), true, false))
+            });
+            let release = clicks.iter().enumerate().find_map(|(k, at)| {
+                (i == 7 + 2 * k).then_some((Some(*at), false, true))
+            });
+            // 没有点击的场景里指针始终不在窗口内，画面和以前一模一样。
+            let idle = (!clicks.is_empty()).then_some((30.0, 30.0));
+            let (pointer, pressed, released) =
+                press.or(release).unwrap_or((idle, false, false));
+            ctx.input.pointer = pointer;
+            ctx.input.pressed = pressed;
+            ctx.input.down = pressed;
+            ctx.input.released = released;
             ctx.frame(&mut target, app);
         }
         target
     }
 
     fn shot(app: &mut GitSyncApp, out: &Path, name: &str, dark: bool, w: f32, h: f32) {
-        let target = render(app, dark, w, h);
+        shot_clicking(app, out, name, dark, w, h, &[]);
+    }
+
+    fn shot_clicking(
+        app: &mut GitSyncApp,
+        out: &Path,
+        name: &str,
+        dark: bool,
+        w: f32,
+        h: f32,
+        clicks: &[(f32, f32)],
+    ) {
+        let target = render_clicking(app, dark, w, h, clicks);
         write_bmp(&out.join(format!("{name}.bmp")), target.snapshot()).unwrap();
+    }
+
+    /// 分支菜单的样例：两个本地分支、两个只在远程的。
+    fn sample_branches() -> engine::BranchMenu {
+        let branch = |name: &str, current: bool, remote_only: bool| gitio::Branch {
+            name: name.into(),
+            current,
+            remote_only,
+        };
+        engine::BranchMenu {
+            blocked: false,
+            can_stash: false,
+            branches: vec![
+                branch("main", true, false),
+                branch("feature/sync-log", false, false),
+                branch("drafts", false, true),
+                branch("release", false, true),
+            ],
+        }
+    }
+
+    /// 把一份现成的分支列表塞给某个仓库，并让界面以为引擎还在读：样例仓库的路径是虚构的，
+    /// 真去读只会失败。
+    fn seed_branches(app: &mut GitSyncApp, id: &str, menu: engine::BranchMenu) {
+        app.branch_lists.insert(
+            id.to_string(),
+            BranchList {
+                generation: 1,
+                pending: true,
+                result: Some(Ok(menu)),
+            },
+        );
+    }
+
+    /// 第一行「Notes」的分支名、以及点开后菜单里「drafts」那一项在面板里的位置（逻辑像素）。
+    const BRANCH_LABEL: (f32, f32) = (130.0, 151.0);
+    const DRAFTS_ITEM: (f32, f32) = (165.0, 293.0);
+
+    #[test]
+    fn clicking_the_branch_name_opens_a_menu_that_switches() {
+        // 界面这条路的端到端：点分支名 → 菜单 → 选一项 → 引擎收到「切换到它」。
+        let (mut app, engine, dir) = sample_app(true);
+        let notes = crate::config::repo_id(Path::new(NOTES));
+        seed_branches(&mut app, &notes, sample_branches());
+
+        let _ = render_clicking(
+            &mut app,
+            false,
+            460.0,
+            560.0,
+            &[BRANCH_LABEL, DRAFTS_ITEM],
+        );
+
+        // 样例仓库的路径是虚构的，所以切换会被拒绝——但拒绝的原因正好证明引擎收到的是这次切换。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let st = engine.ledger.lock().unwrap().get(&notes).cloned();
+            if st.as_ref().is_some_and(|st| !st.status.in_progress()) {
+                assert_eq!(
+                    st.unwrap().last_message.as_deref(),
+                    Some("路径不存在"),
+                    "引擎应当执行了切换并说明为什么没切成"
+                );
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "30 秒内没有完成");
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1732,6 +2044,33 @@ mod snapshot {
         // 总览：浅色、深色。
         shot(&mut app, &out, "overview-light", false, hero.0, hero.1);
         shot(&mut app, &out, "overview-dark", true, hero.0, hero.1);
+
+        // 点第一行的分支名，弹出分支菜单。
+        seed_branches(&mut app, &id(NOTES), sample_branches());
+        shot_clicking(
+            &mut app,
+            &out,
+            "branch-menu-light",
+            false,
+            hero.0,
+            hero.1,
+            &[BRANCH_LABEL],
+        );
+        // 有未提交的改动：分支项全部禁用，只留「贮藏改动」。
+        let mut dirty = sample_branches();
+        dirty.blocked = true;
+        dirty.can_stash = true;
+        seed_branches(&mut app, &id(NOTES), dirty);
+        shot_clicking(
+            &mut app,
+            &out,
+            "branch-menu-dirty-light",
+            false,
+            hero.0,
+            hero.1,
+            &[BRANCH_LABEL],
+        );
+        app.branch_lists.clear();
 
         // 拉取时产生冲突，交给编辑器解决。
         app.selected = Some(id(BLOG));

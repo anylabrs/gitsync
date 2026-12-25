@@ -179,6 +179,8 @@ pub fn step_label(step: &str) -> String {
         "完成变基" => "正在完成变基…".into(),
         "等待编辑器" => "等待编辑器…".into(),
         "放弃拉取" => "正在放弃…".into(),
+        "切换分支" => "正在切换分支…".into(),
+        "贮藏改动" => "正在贮藏…".into(),
         other => other.to_string(),
     }
 }

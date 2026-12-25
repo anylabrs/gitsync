@@ -18,6 +18,8 @@ const T_SHORT: Duration = Duration::from_secs(10);
 const T_STATUS: Duration = Duration::from_secs(30);
 const T_LOCAL: Duration = Duration::from_secs(60);
 const T_NET: Duration = Duration::from_secs(120);
+/// 切换分支：大仓库检出整个工作区。
+const T_SWITCH: Duration = Duration::from_secs(120);
 
 /// git 命令执行结果。
 #[derive(Debug, Clone)]
@@ -424,11 +426,85 @@ pub fn has_commits(repo: &Path) -> bool {
     .unwrap_or(false)
 }
 
-#[allow(dead_code)]
+/// 当前分支名；游离头指针时为 None。
 pub fn current_branch(repo: &Path) -> Option<String> {
     let out = run(repo, &["rev-parse", "--abbrev-ref", "HEAD"], T_SHORT).ok()?;
     let b = out.stdout.trim();
     (out.ok() && b != "HEAD" && !b.is_empty()).then(|| b.to_string())
+}
+
+/// 一个可以切换过去的分支（读本地引用得到，不联网）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    /// 当前所在的分支。
+    pub current: bool,
+    /// 只在 origin 上有、本地还没有的分支。切过去时 git 会新建同名本地分支并跟踪它。
+    pub remote_only: bool,
+}
+
+/// 本地分支，加上 origin 上还没有本地分支的远程分支，各自按最近的提交在前。
+pub fn branches(repo: &Path) -> Result<Vec<Branch>, Attention> {
+    // 排序交给 git：两组引用在同一次输出里按提交时间排好，分开收拢后各自还是那个顺序。
+    let out = run(
+        repo,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)%00%(HEAD)",
+            "refs/heads",
+            "refs/remotes/origin",
+        ],
+        T_STATUS,
+    )
+    .map_err(fail_to_attention)?;
+    if !out.ok() {
+        return Err(Attention::Other {
+            message: short_err(&out.stderr),
+        });
+    }
+    Ok(parse_refs(&out.stdout))
+}
+
+/// 解析 [`branches`] 那条命令的输出：每行是「完整引用名、NUL、`*` 或空格」，`*` 标记当前分支。
+fn parse_refs(stdout: &str) -> Vec<Branch> {
+    let mut locals: Vec<Branch> = Vec::new();
+    let mut remotes: Vec<Branch> = Vec::new();
+    for line in stdout.lines().filter(|l| !l.is_empty()) {
+        let (reference, marker) = line.split_once('\0').unwrap_or((line, ""));
+        let current = marker.contains('*');
+        if let Some(name) = reference.strip_prefix("refs/heads/") {
+            locals.push(Branch {
+                name: name.to_string(),
+                current,
+                remote_only: false,
+            });
+        } else if let Some(name) = reference.strip_prefix("refs/remotes/origin/") {
+            // origin/HEAD 只是指向默认分支的别名，不是一个分支。
+            if !name.is_empty() && name != "HEAD" {
+                remotes.push(Branch {
+                    name: name.to_string(),
+                    current,
+                    remote_only: true,
+                });
+            }
+        }
+    }
+    // 已有同名本地分支的远程分支不单列，切换用的是本地那个。
+    remotes.retain(|r| !locals.iter().any(|l| l.name == r.name));
+    locals.extend(remotes);
+    locals
+}
+
+/// 切换分支。目标只在 origin 上有时，git 会新建同名本地分支并跟踪它。
+/// 大仓库检出要时间，所以不按普通的本地命令算超时。
+pub fn switch_branch(repo: &Path, branch: &str) -> Result<Outcome, Fail> {
+    run(repo, &["switch", branch], T_SWITCH)
+}
+
+/// 贮藏已跟踪文件的未提交改动（不含未跟踪的新文件）。没有可贮藏的改动时也成功返回。
+pub fn stash_push(repo: &Path, message: &str) -> Result<Outcome, Fail> {
+    run(repo, &["stash", "push", "-m", message], T_LOCAL)
 }
 
 /// origin 的 URL（没有 origin 时为 None）。
@@ -624,6 +700,96 @@ mod tests {
         parse_branch_head("main...origin/main [gone]", &mut info);
         assert_eq!(info.branch.as_deref(), Some("main"));
         assert_eq!(info.upstream, None, "上游已删除视为没有上游");
+    }
+
+    #[test]
+    fn parse_refs_keeps_order_and_splits_remote_only() {
+        // for-each-ref 的原始输出：两组引用混在一起按提交时间排好。
+        let out = "refs/heads/feature/login\0*\n\
+                   refs/remotes/origin/topic\0 \n\
+                   refs/heads/main\0 \n\
+                   refs/remotes/origin/HEAD\0 \n\
+                   refs/remotes/origin/main\0 \n";
+        let names: Vec<(String, bool, bool)> = parse_refs(out)
+            .into_iter()
+            .map(|b| (b.name, b.current, b.remote_only))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("feature/login".into(), true, false),
+                ("main".into(), false, false),
+                ("topic".into(), false, true),
+            ],
+            "本地分支在前并保持时间顺序；origin/HEAD 和已有本地分支的 origin/main 不单列"
+        );
+        assert!(parse_refs("").is_empty());
+    }
+
+    /// 建一个带初始提交的仓库，所有测试身份写在仓库自己的配置里。
+    fn scratch_repo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gitsync-io-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "Test"],
+            &["config", "user.email", "test@example.com"],
+            &["checkout", "-q", "-b", "main"],
+        ] {
+            let out = run(&dir, args, T_SHORT).unwrap();
+            assert!(out.ok(), "{args:?}: {}", out.stderr);
+        }
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        assert!(run(&dir, &["add", "-A"], T_SHORT).unwrap().ok());
+        assert!(run(&dir, &["commit", "-q", "-m", "init"], T_SHORT).unwrap().ok());
+        dir
+    }
+
+    #[test]
+    fn branches_switch_and_stash_work_on_a_real_repo() {
+        let dir = scratch_repo("branches");
+        for args in [
+            &["checkout", "-q", "-b", "topic"][..],
+            &["commit", "-q", "--allow-empty", "-m", "topic"],
+            &["checkout", "-q", "main"],
+        ] {
+            assert!(run(&dir, args, T_SHORT).unwrap().ok());
+        }
+
+        let listed = branches(&dir).unwrap();
+        let mut names: Vec<&str> = listed.iter().map(|b| b.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["main", "topic"]);
+        // 两个提交在同一秒里，谁在前不算数；当前标记要准。
+        fn current_of(list: &[Branch]) -> &str {
+            list.iter()
+                .find(|b| b.current)
+                .map(|b| b.name.as_str())
+                .unwrap_or_default()
+        }
+        assert_eq!(current_of(&listed), "main");
+
+        assert!(switch_branch(&dir, "topic").unwrap().ok());
+        assert_eq!(current_branch(&dir).as_deref(), Some("topic"));
+        assert_eq!(current_of(&branches(&dir).unwrap()), "topic", "当前标记跟着切换走");
+
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "untracked\n").unwrap();
+        assert!(probe(&dir).unwrap().tracked_dirty);
+        assert!(stash_push(&dir, "GitSync 测试").unwrap().ok());
+        let after = probe(&dir).unwrap();
+        assert!(!after.tracked_dirty, "贮藏后已跟踪的改动不在工作区了");
+        assert_eq!(after.dirty_files, vec!["new.txt"], "未跟踪的新文件留在原地");
+        let list = run(&dir, &["stash", "list"], T_SHORT).unwrap();
+        assert!(list.stdout.contains("GitSync 测试"), "{}", list.stdout);
+
+        // 没有可贮藏的改动时 git 也返回成功，只是不新建贮藏。
+        assert!(stash_push(&dir, "再来一次").unwrap().ok());
+        let list = run(&dir, &["stash", "list"], T_SHORT).unwrap();
+        assert_eq!(list.stdout.lines().count(), 1);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

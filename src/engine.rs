@@ -402,6 +402,133 @@ pub fn sync_repo(
     oc
 }
 
+/// 切换分支的结果。
+#[derive(Debug, Clone, Default)]
+pub struct SwitchOutcome {
+    /// 现在是否在目标分支上。
+    pub switched: bool,
+    pub message: String,
+    /// 没切换成时要显示的状态。`None`：仓库还是原来的样子，按本地视图显示即可。
+    pub status: Option<Status>,
+}
+
+/// 把仓库切到 `target` 分支。可在任意线程调用，不触碰引擎状态。
+///
+/// 有未提交的改动时不动：改到一半的东西不该跟着切换跑到别的分支上，先让用户提交或贮藏。
+pub fn switch_repo(repo: &RepoConfig, target: &str, progress: &dyn Fn(Progress)) -> SwitchOutcome {
+    let path = &repo.path;
+    let refuse = |status: Option<Status>, message: String| SwitchOutcome {
+        switched: false,
+        message,
+        status,
+    };
+
+    progress(Progress::Step("切换分支"));
+
+    if target.is_empty() || target.starts_with('-') {
+        return refuse(None, "分支名无效".into());
+    }
+    let info = match gitio::probe(path) {
+        Ok(i) => i,
+        Err(att) => return refuse(Some(Status::Attention(att.clone())), att.text()),
+    };
+    if !info.unmerged.is_empty() {
+        return refuse(
+            Some(Status::Conflict {
+                files: info.unmerged,
+            }),
+            "有未解决的冲突，先处理再切换".into(),
+        );
+    }
+    if gitio::rebase_in_progress(path) {
+        return refuse(
+            Some(Status::Attention(Attention::Rebase)),
+            "有未完成的变基，先处理再切换".into(),
+        );
+    }
+    if gitio::index_locked(path) {
+        return refuse(
+            Some(Status::Attention(Attention::Locked)),
+            "git 正被占用，稍后再试".into(),
+        );
+    }
+    if info.unborn {
+        return refuse(None, "仓库还没有提交，暂时不能切换分支".into());
+    }
+    if uncommitted_for(repo.mode, &info) {
+        return refuse(
+            None,
+            if info.tracked_dirty {
+                "有未提交的改动，先提交或贮藏再切换".into()
+            } else {
+                // 走到这里只可能是快照模式：贮藏帮不上忙，同步一下才会把新文件提交成快照。
+                "有未提交的新文件，快照模式先点「立即同步」提交成快照再切换".into()
+            },
+        );
+    }
+    if info.branch.as_deref() == Some(target) {
+        return SwitchOutcome {
+            switched: true,
+            message: format!("已经在 {target} 上"),
+            status: None,
+        };
+    }
+    // 目标只在 origin 上时，git 会新建同名本地分支并跟踪它。
+    match gitio::switch_branch(path, target) {
+        Ok(out) if out.ok() => SwitchOutcome {
+            switched: true,
+            message: format!("已切换到 {target}"),
+            status: None,
+        },
+        Ok(out) => refuse(
+            None,
+            format!("没有切换到 {target}：{}", git_error(&out.stderr)),
+        ),
+        Err(e) => refuse(
+            Some(Status::Attention(gitio::fail_to_attention(e))),
+            format!("没有切换到 {target}：git 命令没有完成"),
+        ),
+    }
+}
+
+/// 切换分支眼里的「有未提交的改动」。
+///
+/// 提交模式只看已跟踪的文件：新文件它本来就不碰，切换时原样留在工作区。
+/// 快照模式会连新文件一起提交成快照，所以新文件同样是没提交的内容，不能跟着跑到别的分支上。
+fn uncommitted_for(mode: SyncMode, info: &gitio::RepoInfo) -> bool {
+    if mode == SyncMode::Snapshot {
+        !info.dirty_files.is_empty()
+    } else {
+        info.tracked_dirty
+    }
+}
+
+/// git 报错的开头一句，带上它点名的文件（最多三个）。
+///
+/// `short_err` 取的是最后一行，而 git 的输出常常以「Aborting」收尾，看不出原因。
+fn git_error(stderr: &str) -> String {
+    let mut lines = stderr.lines().skip_while(|l| l.trim().is_empty());
+    let head = lines
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("error: ")
+        .trim_start_matches("fatal: ")
+        .trim_end_matches(':');
+    let mut message: String = head.chars().take(200).collect();
+    // 紧跟其后、缩进的行是 git 点名的文件。
+    let files: Vec<&str> = lines
+        .take_while(|l| l.starts_with([' ', '\t']) && !l.trim().is_empty())
+        .take(3)
+        .map(str::trim)
+        .collect();
+    if !files.is_empty() {
+        message.push('：');
+        message.push_str(&files.join("、"));
+    }
+    message
+}
+
 /// 快照提交：add -A → 安全检查 → commit。返回是否真的产生了提交。
 fn snapshot_commit(path: &Path) -> Result<bool, String> {
     let out = gitio::add_all(path).map_err(|e| e.to_string())?;
@@ -483,10 +610,16 @@ enum Job {
     Sync { id: String, reason: Reason },
     Resolve { id: String },
     AbortPull { id: String },
+    /// 切换分支，成功后立刻同步一次。
+    Switch { id: String, target: String },
+    /// 贮藏未提交的改动。
+    Stash { id: String },
     /// 本地状态刷新（不联网）。
     Refresh { id: String },
     /// 添加仓库前的探测。
     Probe { path: PathBuf, generation: u64 },
+    /// 分支菜单用：读一次分支列表。
+    Branches { id: String, generation: u64 },
     /// 测试用：模拟一个中途崩溃的同步 / 刷新任务。
     #[cfg(test)]
     Boom {
@@ -497,25 +630,34 @@ enum Job {
 
 impl Job {
     /// 这个任务针对的仓库（探测任务没有）。
+    ///
+    /// 读分支列表也不算：它出错不该动仓库的状态，那次状态可能正属于进行中的同步。
     fn repo_id(&self) -> Option<&str> {
         match self {
             Job::Sync { id, .. }
             | Job::Resolve { id }
             | Job::AbortPull { id }
+            | Job::Switch { id, .. }
+            | Job::Stash { id }
             | Job::Refresh { id } => Some(id),
             #[cfg(test)]
             Job::Boom { id, .. } => Some(id),
-            Job::Probe { .. } => None,
+            Job::Probe { .. } | Job::Branches { .. } => None,
         }
     }
 
-    /// 入队时是否计入了活动数（同步、解决冲突、放弃拉取计入；刷新、探测不计入）。
+    /// 入队时是否计入了活动数（同步、解决冲突、放弃拉取、切换分支、贮藏改动计入；
+    /// 刷新、探测、读分支列表不计入）。
     fn counted(&self) -> bool {
         match self {
-            Job::Sync { .. } | Job::Resolve { .. } | Job::AbortPull { .. } => true,
+            Job::Sync { .. }
+            | Job::Resolve { .. }
+            | Job::AbortPull { .. }
+            | Job::Switch { .. }
+            | Job::Stash { .. } => true,
             #[cfg(test)]
             Job::Boom { as_refresh, .. } => !*as_refresh,
-            Job::Refresh { .. } | Job::Probe { .. } => false,
+            Job::Refresh { .. } | Job::Probe { .. } | Job::Branches { .. } => false,
         }
     }
 }
@@ -526,6 +668,8 @@ struct JobCrash {
     counted: bool,
     /// 探测任务：崩溃后要给「添加仓库」对话框一个交代，别让它一直转圈。
     probe: Option<(PathBuf, u64)>,
+    /// 读分支列表：同样要给分支菜单一个交代。
+    branches: Option<(String, u64)>,
 }
 
 impl JobCrash {
@@ -535,6 +679,10 @@ impl JobCrash {
             counted: job.counted(),
             probe: match job {
                 Job::Probe { path, generation } => Some((path.clone(), *generation)),
+                _ => None,
+            },
+            branches: match job {
+                Job::Branches { id, generation } => Some((id.clone(), *generation)),
                 _ => None,
             },
         }
@@ -579,6 +727,26 @@ pub enum Event {
         generation: u64,
         result: Result<ProbeInfo, Attention>,
     },
+    /// 分支列表，给切换分支的菜单用。
+    Branches {
+        id: String,
+        generation: u64,
+        result: Result<BranchMenu, Attention>,
+    },
+    /// 分支切换结束。`ok`：已经在目标分支上，并且随后的同步也完成了。
+    Switched { id: String, ok: bool, message: String },
+    /// 贮藏改动结束。
+    Stashed { id: String, ok: bool, message: String },
+}
+
+/// 分支菜单要的数据。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BranchMenu {
+    pub branches: Vec<gitio::Branch>,
+    /// 有未提交的改动，现在不能切换（见 [`uncommitted_for`]）。
+    pub blocked: bool,
+    /// 已跟踪的文件有改动：贮藏（stash）能解决。
+    pub can_stash: bool,
 }
 
 #[derive(Default)]
@@ -639,6 +807,12 @@ fn apply_view(st: &mut RepoState, view: &LocalView) {
     if matches!(st.status, Status::Syncing { .. }) {
         return;
     }
+    write_view(st, view);
+}
+
+/// 无条件写入本地视图。给「任务结束时仓库还是『同步中』」的场合用：切换分支、贮藏改动
+/// 收尾时状态正是自己置的「同步中」，`apply_view` 会跳过。
+fn write_view(st: &mut RepoState, view: &LocalView) {
     st.status = view.status.clone();
     st.branch.clone_from(&view.branch);
     st.ahead = view.ahead;
@@ -1099,27 +1273,13 @@ impl Engine {
             Job::Sync { id, reason } => {
                 let lock = repo_lock(&self.locks, &id);
                 let _guard = lock.lock().unwrap();
-                let cfg = self.cfg.lock().unwrap().clone();
-                let Some(repo) = cfg.repo(&id).cloned() else {
-                    // 仓库已被移除：清掉它的台账项，别留下永远的「排队」。
-                    let mut ledger = self.ledger.lock().unwrap();
-                    ledger.remove(&id);
-                    let _ = state::save(&self.dir, &ledger);
-                    drop(ledger);
-                    self.active.fetch_sub(1, Ordering::SeqCst);
-                    self.finish_check();
+                let Some(repo) = self.repo_of(&id) else {
+                    self.forget_removed(&id);
                     return;
                 };
                 let opts = SyncOptions::for_reason(reason);
                 let began = Instant::now();
-                let outcome = sync_repo(&repo, &opts, &|p| match p {
-                    Progress::Step(s) => self.update_repo(&id, |st| {
-                        st.status = Status::Syncing {
-                            step: s.into(),
-                        };
-                    }),
-                    Progress::PushStarted => self.update_repo(&id, |st| st.pending_push = true),
-                });
+                let outcome = sync_repo(&repo, &opts, &|p| self.progress(&id, p));
                 // 每一次同步都留痕，事后能核对「到底有没有按间隔跑」。
                 log_info!(
                     "同步[{}] {}：{}（{} 毫秒）",
@@ -1157,6 +1317,16 @@ impl Engine {
                 self.active.fetch_sub(1, Ordering::SeqCst);
                 self.finish_check();
             }
+            Job::Switch { id, target } => {
+                self.do_switch(&id, &target);
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                self.finish_check();
+            }
+            Job::Stash { id } => {
+                self.do_stash(&id);
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                self.finish_check();
+            }
             Job::Refresh { id } => self.do_refresh(&id),
             #[cfg(test)]
             Job::Boom { id, .. } => panic!("测试用：模拟任务中途崩溃（{id}）"),
@@ -1168,7 +1338,56 @@ impl Engine {
                     result,
                 });
             }
+            Job::Branches { id, generation } => {
+                // 菜单要知道有没有未提交的改动：有的话分支项全部禁用，只留「贮藏改动」。
+                // 和切换用的是同一次预检，所以这里读不出来时菜单直接说明原因。
+                let result = self
+                    .repo_of(&id)
+                    .ok_or(Attention::Missing)
+                    .and_then(|repo| {
+                        let info = gitio::probe(&repo.path)?;
+                        let branches = gitio::branches(&repo.path)?;
+                        Ok(BranchMenu {
+                            branches,
+                            blocked: uncommitted_for(repo.mode, &info),
+                            can_stash: info.tracked_dirty,
+                        })
+                    });
+                self.notify(Event::Branches {
+                    id,
+                    generation,
+                    result,
+                });
+            }
         }
+    }
+
+    /// 配置里的仓库；已被移除时为 None。
+    fn repo_of(&self, id: &str) -> Option<RepoConfig> {
+        self.cfg.lock().unwrap().repo(id).cloned()
+    }
+
+    /// 把同步流程的进度写进台账。
+    fn progress(&self, id: &str, p: Progress) {
+        match p {
+            Progress::Step(s) => self.update_repo(id, |st| {
+                st.status = Status::Syncing {
+                    step: s.into(),
+                };
+            }),
+            Progress::PushStarted => self.update_repo(id, |st| st.pending_push = true),
+        }
+    }
+
+    /// 计入活动数的任务发现仓库已被移除：清掉它的台账项，别留下永远的「排队」。
+    fn forget_removed(&self, id: &str) {
+        {
+            let mut ledger = self.ledger.lock().unwrap();
+            ledger.remove(id);
+            let _ = state::save(&self.dir, &ledger);
+        }
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        self.finish_check();
     }
 
     /// 用本地视图刷新台账的状态字段（保留上次同步时间、暂停等）。
@@ -1217,6 +1436,15 @@ impl Engine {
         if let Some((path, generation)) = &crash.probe {
             self.notify(Event::Probed {
                 path: path.clone(),
+                generation: *generation,
+                result: Err(Attention::Other {
+                    message: format!("内部错误：{message}"),
+                }),
+            });
+        }
+        if let Some((id, generation)) = &crash.branches {
+            self.notify(Event::Branches {
+                id: id.clone(),
                 generation: *generation,
                 result: Err(Attention::Other {
                     message: format!("内部错误：{message}"),
@@ -1428,6 +1656,106 @@ impl Engine {
         }
     }
 
+    /// 切换分支，成功后立刻同步一次：新分支可能落后于远程，切过去就该是最新的。
+    fn do_switch(&self, id: &str, target: &str) {
+        let lock = repo_lock(&self.locks, id);
+        let _guard = lock.lock().unwrap();
+        let Some(repo) = self.repo_of(id) else {
+            self.forget_removed(id);
+            return;
+        };
+        let began = Instant::now();
+        // 日志里记的是 git 眼里的当前分支，不拿台账里可能过时的那个。
+        let from = gitio::current_branch(&repo.path).unwrap_or_else(|| "HEAD".into());
+        let result = switch_repo(&repo, target, &|p| self.progress(id, p));
+        let (ok, message) = if result.switched {
+            let mut outcome = sync_repo(
+                &repo,
+                &SyncOptions::for_reason(Reason::Manual),
+                &|p| self.progress(id, p),
+            );
+            let synced = outcome.success;
+            outcome.message = Some(if synced {
+                format!("{}，已同步", result.message)
+            } else {
+                format!(
+                    "{}；{}",
+                    result.message,
+                    outcome
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| outcome.status.label())
+                )
+            });
+            self.apply_outcome(id, Reason::Manual, &outcome);
+            if outcome.status.is_conflict() {
+                self.notify(Event::Conflict { id: id.into() });
+            }
+            (synced, outcome.message.unwrap_or_default())
+        } else {
+            // 仓库还是原来的样子：显示它的实际状态，外加没切换的原因。
+            let view = local_view(&repo);
+            let status = result.status.unwrap_or_else(|| view.status.clone());
+            let message = result.message.clone();
+            self.update_repo(id, |st| {
+                write_view(st, &view);
+                st.status = status.clone();
+                st.last_message = Some(message.clone());
+            });
+            (false, message)
+        };
+        // 每一次切换都留痕，事后能核对。
+        log_info!(
+            "切换分支[手动] {}：{from} -> {target}：{message}（{} 毫秒）",
+            repo.display_name(),
+            began.elapsed().as_millis()
+        );
+        self.notify(Event::Switched {
+            id: id.into(),
+            ok,
+            message,
+        });
+    }
+
+    /// 贮藏已跟踪文件的未提交改动。没有可贮藏的改动时不新建贮藏。
+    fn do_stash(&self, id: &str) {
+        let lock = repo_lock(&self.locks, id);
+        let _guard = lock.lock().unwrap();
+        let Some(repo) = self.repo_of(id) else {
+            self.forget_removed(id);
+            return;
+        };
+        let began = Instant::now();
+        let (ok, message) = match gitio::probe(&repo.path) {
+            Err(att) => (false, att.text()),
+            Ok(info) if !info.tracked_dirty => (true, "没有可贮藏的改动".to_string()),
+            Ok(_) => {
+                match gitio::stash_push(&repo.path, &format!("GitSync {}", timestamp_text())) {
+                    Ok(out) if out.ok() => {
+                        (true, "改动已贮藏，可用 git stash pop 恢复".to_string())
+                    }
+                    Ok(out) => (false, format!("贮藏失败：{}", git_error(&out.stderr))),
+                    Err(e) => (false, format!("贮藏失败：{e}")),
+                }
+            }
+        };
+        log_info!(
+            "贮藏改动[手动] {}：{message}（{} 毫秒）",
+            repo.display_name(),
+            began.elapsed().as_millis()
+        );
+        let view = local_view(&repo);
+        self.update_repo(id, |st| {
+            write_view(st, &view);
+            st.last_message = Some(message.clone());
+        });
+        self.notify(Event::Stashed {
+            id: id.into(),
+            ok,
+            message,
+        });
+    }
+
     pub fn resolve_with_editor(&self, id: &str) {
         if self.is_exiting() {
             return;
@@ -1450,6 +1778,43 @@ impl Engine {
             };
         });
         self.enqueue(Job::AbortPull { id: id.into() });
+    }
+
+    /// 切换分支。成功后立刻对该仓库同步一次，结果走 [`Event::Switched`]。
+    pub fn switch_branch(&self, id: &str, target: &str) {
+        if self.is_exiting() {
+            return;
+        }
+        self.update_repo(id, |st| {
+            st.status = Status::Syncing {
+                step: "切换分支".into(),
+            };
+        });
+        self.enqueue(Job::Switch {
+            id: id.into(),
+            target: target.into(),
+        });
+    }
+
+    /// 贮藏未提交的改动（不含未跟踪的新文件），结果走 [`Event::Stashed`]。
+    pub fn stash_changes(&self, id: &str) {
+        if self.is_exiting() {
+            return;
+        }
+        self.update_repo(id, |st| {
+            st.status = Status::Syncing {
+                step: "贮藏改动".into(),
+            };
+        });
+        self.enqueue(Job::Stash { id: id.into() });
+    }
+
+    /// 分支菜单用：在后台读一次分支列表，结果走 [`Event::Branches`]。
+    pub fn load_branches(&self, id: &str, generation: u64) {
+        self.dispatch(Job::Branches {
+            id: id.into(),
+            generation,
+        });
     }
 
     /// 添加对话框用：在后台探测一个路径。
@@ -1765,6 +2130,195 @@ mod tests {
         assert_eq!(t.len(), 16);
     }
 
+    // ---- 切换分支 ----
+
+    fn switch(cfg: &RepoConfig, target: &str) -> SwitchOutcome {
+        switch_repo(cfg, target, &|_| {})
+    }
+
+    fn head_branch(work: &Path) -> String {
+        git(work, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .stdout
+            .trim()
+            .to_string()
+    }
+
+    /// 在 `work` 里建一个带新提交的分支并推到 origin（顺带建好上游），建完留在那个分支上。
+    fn add_branch(f: &Fixture, name: &str) {
+        expect_git(&f.work, &["checkout", "-q", "-b", name]);
+        std::fs::write(f.work.join(format!("{name}.txt")), "work\n").unwrap();
+        expect_git(&f.work, &["add", "-A"]);
+        expect_git(&f.work, &["commit", "-q", "-m", name]);
+        expect_git(&f.work, &["push", "-q", "--set-upstream", "origin", name]);
+    }
+
+    /// 某个本地分支的上游（没设上游时为空）。
+    fn upstream_of(work: &Path, branch: &str) -> String {
+        git(
+            work,
+            &[
+                "for-each-ref",
+                "--format=%(upstream:short)",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .stdout
+        .trim()
+        .to_string()
+    }
+
+    #[test]
+    fn git_error_leads_with_the_reason() {
+        let stderr = "error: Your local changes to the following files would be overwritten by checkout:\n\
+                      \ta.txt\n\tb.txt\nPlease commit your changes or stash them before you switch branches.\n\
+                      Aborting\n";
+        assert_eq!(
+            git_error(stderr),
+            "Your local changes to the following files would be overwritten by checkout：a.txt、b.txt"
+        );
+        assert_eq!(git_error("fatal: invalid reference: nope\n"), "invalid reference: nope");
+        assert_eq!(git_error(""), "");
+    }
+
+    #[test]
+    fn switch_moves_to_an_existing_branch() {
+        let f = fixture("switch");
+        add_branch(&f, "topic");
+        expect_git(&f.work, &["checkout", "-q", "main"]);
+        let cfg = repo_cfg(&f.work, SyncMode::Commit);
+
+        let r = switch(&cfg, "topic");
+        assert!(r.switched, "{}", r.message);
+        assert_eq!(head_branch(&f.work), "topic");
+        assert!(f.work.join("topic.txt").exists(), "工作区已经是目标分支的内容");
+        assert_eq!(r.status, None);
+
+        let again = switch(&cfg, "topic");
+        assert!(again.switched);
+        assert!(again.message.contains("已经在"), "{}", again.message);
+        std::fs::remove_dir_all(&f.root).ok();
+    }
+
+    #[test]
+    fn switch_creates_a_local_branch_from_origin() {
+        let f = fixture("switch-remote");
+        add_branch(&f, "topic");
+        // 远程有、本地没有：这种分支切过去时由 git 新建。
+        expect_git(&f.work, &["checkout", "-q", "main"]);
+        expect_git(&f.work, &["branch", "-q", "-D", "topic"]);
+        expect_git(&f.work, &["fetch", "-q", "origin"]);
+
+        let r = switch(&repo_cfg(&f.work, SyncMode::Commit), "topic");
+        assert!(r.switched, "{}", r.message);
+        assert_eq!(head_branch(&f.work), "topic");
+        assert_eq!(upstream_of(&f.work, "topic"), "origin/topic", "新建的本地分支跟踪 origin/topic");
+        std::fs::remove_dir_all(&f.root).ok();
+    }
+
+    #[test]
+    fn switch_refuses_tracked_changes_but_not_untracked_files() {
+        let f = fixture("switch-dirty");
+        add_branch(&f, "topic");
+        expect_git(&f.work, &["checkout", "-q", "main"]);
+        let cfg = repo_cfg(&f.work, SyncMode::Commit);
+
+        // 改到一半的已跟踪文件不能跟着切换跑到别的分支上。
+        std::fs::write(f.work.join("a.txt"), "half done\n").unwrap();
+        let r = switch(&cfg, "topic");
+        assert!(!r.switched);
+        assert!(r.message.contains("未提交"), "{}", r.message);
+        assert_eq!(r.status, None, "仓库没动，按原来的状态显示");
+        assert_eq!(head_branch(&f.work), "main");
+        assert_eq!(text_of(&f.work.join("a.txt")), "half done", "改动原样保留");
+
+        // 只有未跟踪的新文件时照常切换，它们留在工作区。
+        expect_git(&f.work, &["checkout", "--", "a.txt"]);
+        std::fs::write(f.work.join("draft.md"), "draft\n").unwrap();
+        let r = switch(&cfg, "topic");
+        assert!(r.switched, "{}", r.message);
+        assert_eq!(head_branch(&f.work), "topic");
+        assert_eq!(text_of(&f.work.join("draft.md")), "draft");
+        std::fs::remove_dir_all(&f.root).ok();
+    }
+
+    #[test]
+    fn snapshot_mode_counts_new_files_as_uncommitted() {
+        // 快照模式会把新文件也提交成快照：它们同样不能跟着切换跑到别的分支上。
+        let f = fixture("switch-snapshot");
+        add_branch(&f, "topic");
+        expect_git(&f.work, &["checkout", "-q", "main"]);
+        std::fs::write(f.work.join("new note.md"), "draft\n").unwrap();
+
+        let r = switch(&repo_cfg(&f.work, SyncMode::Snapshot), "topic");
+        assert!(!r.switched);
+        assert!(r.message.contains("未提交"), "{}", r.message);
+        assert_eq!(head_branch(&f.work), "main");
+
+        // 提交模式本来就不碰新文件，同样的状态下照常切换。
+        let r = switch(&repo_cfg(&f.work, SyncMode::Commit), "topic");
+        assert!(r.switched, "{}", r.message);
+        assert_eq!(head_branch(&f.work), "topic");
+        assert_eq!(text_of(&f.work.join("new note.md")), "draft");
+        std::fs::remove_dir_all(&f.root).ok();
+    }
+
+    #[test]
+    fn switch_stays_put_when_git_refuses() {
+        // 目标分支里有同名的未跟踪文件：git 不肯覆盖它，切换整体不做。
+        let f = fixture("switch-refuse");
+        add_branch(&f, "topic");
+        expect_git(&f.work, &["checkout", "-q", "main"]);
+        std::fs::write(f.work.join("topic.txt"), "my own copy\n").unwrap();
+
+        let r = switch(&repo_cfg(&f.work, SyncMode::Commit), "topic");
+        assert!(!r.switched);
+        assert!(
+            r.message.contains("topic.txt"),
+            "把 git 点名的文件带出来：{}",
+            r.message
+        );
+        assert_eq!(head_branch(&f.work), "main");
+        assert_eq!(text_of(&f.work.join("topic.txt")), "my own copy");
+        std::fs::remove_dir_all(&f.root).ok();
+    }
+
+    #[test]
+    fn switch_refuses_during_a_conflict() {
+        // 两边改了同一行，拉取后停在冲突里：这时切走会把没解决的变基丢在半路。
+        let f = fixture("switch-conflict");
+        expect_git(&f.work, &["branch", "topic"]);
+        let other = f.root.join("other");
+        expect_git(
+            &f.root,
+            &["clone", &f.remote.to_string_lossy(), &other.to_string_lossy()],
+        );
+        expect_git(&other, &["config", "user.name", "Test"]);
+        expect_git(&other, &["config", "user.email", "test@example.com"]);
+        std::fs::write(other.join("a.txt"), "from remote\n").unwrap();
+        expect_git(&other, &["add", "-A"]);
+        expect_git(&other, &["commit", "-q", "-m", "remote edit"]);
+        expect_git(&other, &["push", "-q", "origin", "main"]);
+        std::fs::write(f.work.join("a.txt"), "from local\n").unwrap();
+        expect_git(&f.work, &["add", "-A"]);
+        expect_git(&f.work, &["commit", "-q", "-m", "local edit"]);
+        let cfg = repo_cfg(&f.work, SyncMode::Commit);
+        assert!(run_sync(&cfg, &SyncOptions::default()).status.is_conflict());
+
+        let r = switch(&cfg, "topic");
+        assert!(!r.switched);
+        assert!(r.message.contains("冲突"), "{}", r.message);
+        assert!(
+            matches!(&r.status, Some(Status::Conflict { files }) if files.contains(&"a.txt".to_string())),
+            "冲突状态原样显示：{:?}",
+            r.status
+        );
+        // 变基期间 HEAD 是游离的，所以不看分支名：变基没被动过、冲突标记还在原处，就说明人还留在这里。
+        assert!(gitio::rebase_in_progress(&f.work), "变基没被动过");
+        let text = text_of(&f.work.join("a.txt"));
+        assert!(text.contains("<<<<<<<") && text.contains("from local"), "冲突现场保持原样：{text}");
+        std::fs::remove_dir_all(&f.root).ok();
+    }
+
     // ---- 引擎级 ----
 
     fn engine_with(name: &str, repos: Vec<RepoConfig>) -> (Arc<Engine>, PathBuf) {
@@ -1795,6 +2349,171 @@ mod tests {
             .get(id)
             .map(|s| s.status.clone())
             .unwrap_or_default()
+    }
+
+    fn state_of(engine: &Engine, id: &str) -> RepoState {
+        engine
+            .ledger
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 收下引擎到目前为止发出的事件，直到其中出现 `done` 要找的那个。
+    fn events_until(engine: &Engine, what: &str, mut done: impl FnMut(&[Event]) -> bool) -> Vec<Event> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut all = Vec::new();
+        while !done(&all) {
+            assert!(Instant::now() < deadline, "{what}：60 秒内没有完成");
+            all.extend(engine.events.lock().unwrap().try_iter());
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        all
+    }
+
+    fn wait_idle(engine: &Engine, id: &str, what: &str) {
+        wait_until(what, || {
+            !engine.is_busy() && !status_of(engine, id).in_progress()
+        });
+    }
+
+    #[test]
+    fn switch_job_switches_then_syncs() {
+        let f = fixture("switch-job");
+        add_branch(&f, "topic");
+        expect_git(&f.work, &["checkout", "-q", "main"]);
+        let repo = repo_cfg(&f.work, SyncMode::Commit);
+        let id = repo.id();
+        let (engine, dir) = engine_with("switch-job", vec![repo]);
+
+        engine.switch_branch(&id, "topic");
+        wait_idle(&engine, &id, "切换并同步完成");
+        let st = state_of(&engine, &id);
+        assert_eq!(st.branch.as_deref(), Some("topic"));
+        assert_eq!(st.status, Status::Synced, "切换后立刻同步了一次");
+        assert!(
+            st.last_message.as_deref().is_some_and(|m| m.contains("已切换到 topic")),
+            "{:?}",
+            st.last_message
+        );
+        assert_eq!(head_branch(&f.work), "topic");
+
+        // 分支菜单读到的列表。
+        engine.load_branches(&id, 7);
+        let events = events_until(&engine, "分支列表", |evs| {
+            evs.iter()
+                .any(|e| matches!(e, Event::Branches { generation: 7, .. }))
+        });
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Switched {
+                    ok: true,
+                    message,
+                    ..
+                } if message.contains("已切换到 topic")
+            )),
+            "{events:?}"
+        );
+        let menu = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Branches {
+                    result: Ok(menu), ..
+                } => Some(menu),
+                _ => None,
+            })
+            .expect("应有分支列表事件");
+        assert!(!menu.blocked && !menu.can_stash);
+        let mut names: Vec<&str> = menu.branches.iter().map(|b| b.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["main", "topic"]);
+        assert_eq!(
+            menu.branches
+                .iter()
+                .find(|b| b.current)
+                .map(|b| b.name.as_str()),
+            Some("topic")
+        );
+
+        let _ = std::fs::remove_dir_all(&f.root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_repo_is_refused_until_stashed() {
+        let f = fixture("switch-stash");
+        add_branch(&f, "topic");
+        expect_git(&f.work, &["checkout", "-q", "main"]);
+        let repo = repo_cfg(&f.work, SyncMode::Commit);
+        let id = repo.id();
+        let (engine, dir) = engine_with("switch-stash", vec![repo]);
+        std::fs::write(f.work.join("a.txt"), "half done\n").unwrap();
+
+        // 有未提交的改动：引擎再查一遍，拒绝切换，仓库不能停在「正在切换分支…」。
+        engine.switch_branch(&id, "topic");
+        wait_idle(&engine, &id, "拒绝切换");
+        assert_eq!(head_branch(&f.work), "main");
+        let st = state_of(&engine, &id);
+        assert_eq!(st.status, Status::Dirty, "按实际状态显示");
+        assert!(
+            st.last_message
+                .as_deref()
+                .is_some_and(|m| m.contains("未提交")),
+            "{:?}",
+            st.last_message
+        );
+
+        engine.load_branches(&id, 1);
+        let events = events_until(&engine, "分支列表", |evs| {
+            evs.iter()
+                .any(|e| matches!(e, Event::Branches { generation: 1, .. }))
+        });
+        assert!(events.iter().any(
+            |e| matches!(e, Event::Switched { ok: false, .. }),
+        ), "{events:?}");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Branches {
+                    result: Ok(BranchMenu {
+                        blocked: true,
+                        can_stash: true,
+                        ..
+                    }),
+                    ..
+                }
+            )),
+            "菜单据此禁用分支项、只留贮藏：{events:?}"
+        );
+
+        engine.stash_changes(&id);
+        wait_idle(&engine, &id, "贮藏完成");
+        assert_eq!(text_of(&f.work.join("a.txt")), "one", "改动进了贮藏");
+        let st = state_of(&engine, &id);
+        assert!(!st.dirty);
+        assert_eq!(st.status, Status::Synced);
+        let list = git(&f.work, &["stash", "list"]);
+        assert!(list.stdout.contains("GitSync"), "{}", list.stdout);
+
+        engine.switch_branch(&id, "topic");
+        wait_idle(&engine, &id, "贮藏后切换");
+        assert_eq!(head_branch(&f.work), "topic");
+        assert_eq!(state_of(&engine, &id).status, Status::Synced);
+        let events = events_until(&engine, "贮藏与切换的结果", |evs| {
+            evs.iter().any(|e| matches!(e, Event::Switched { ok: true, .. }))
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Stashed { ok: true, .. })),
+            "{events:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&f.root);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
