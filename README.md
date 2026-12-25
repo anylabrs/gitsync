@@ -213,6 +213,7 @@ flowchart LR
 | `src/autostart.rs` | 开机自启动 |
 | `src/session_hook.rs` | 关机 / 注销时的会话钩子 |
 | `src/log.rs` | 滚动日志 |
+| `build.rs` | 构建时把程序图标（`resources/app.ico`）嵌进 exe |
 
 ```bash
 cargo build      # 调试构建
@@ -224,7 +225,7 @@ cargo test --release render_snapshots -- --ignored   # 离屏渲染界面，输�
 powershell -File docs/screenshots.ps1                # 转成 docs/images/ 下的 PNG，并合成头图
 ```
 
-README 里的截图就是这样生成的。
+README 里的截图和 exe 的图标 `resources/app.ico` 都是这样生成的。
 
 ## 🧭 已知限制
 

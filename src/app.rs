@@ -205,8 +205,9 @@ pub enum IconState {
     Attention,
 }
 
-/// 应用图标：圆角方块加一个白色的断环（同步符号），4×4 超采样抗锯齿。
-pub fn app_icon(state: IconState, size: u32) -> Bitmap {
+/// 应用图标的原始像素（RGBA，自上而下）：圆角方块加一个白色的断环（同步符号），4×4 超采样抗锯齿。
+/// exe 文件里的图标也是用它画的，所以各处看到的是同一个图标。
+pub fn app_icon_rgba(state: IconState, size: u32) -> Vec<u8> {
     let bg = match state {
         IconState::Normal => [37.0, 99.0, 235.0],
         IconState::Busy => [59.0, 130.0, 246.0],
@@ -254,7 +255,12 @@ pub fn app_icon(state: IconState, size: u32) -> Bitmap {
             ]);
         }
     }
-    Bitmap::from_rgba(size, size, rgba).expect("icon")
+    rgba
+}
+
+/// 应用图标：圆角方块加一个白色的断环（同步符号）。
+pub fn app_icon(state: IconState, size: u32) -> Bitmap {
+    Bitmap::from_rgba(size, size, app_icon_rgba(state, size)).expect("icon")
 }
 
 // ---------------------------------------------------------------------------
@@ -1612,6 +1618,57 @@ mod snapshot {
         (app, engine, dir)
     }
 
+    /// 把应用图标写成多尺寸的 .ico：每个尺寸一张未压缩的 32 位位图。嵌进 exe 之后它就是
+    /// 程序图标——资源管理器里的文件图标、快捷方式，以及任务栏在窗口没有大图标时的退路，
+    /// 用的都是它。
+    fn write_ico(path: &Path, sizes: &[u32]) {
+        /// 单个尺寸的图像数据：BITMAPINFOHEADER + 像素（自下而上，BGRA）+ AND 掩码。
+        fn image(size: u32) -> Vec<u8> {
+            let rgba = app_icon_rgba(IconState::Normal, size);
+            let mask_row = ((size as usize + 31) / 32) * 4;
+            let mask_len = mask_row * size as usize;
+            let mut data = Vec::with_capacity(40 + rgba.len() + mask_len);
+            data.extend_from_slice(&40u32.to_le_bytes()); // biSize
+            data.extend_from_slice(&(size as i32).to_le_bytes()); // biWidth
+            data.extend_from_slice(&((size * 2) as i32).to_le_bytes()); // biHeight：像素和掩码加在一起
+            data.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+            data.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+            data.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB，不压缩
+            data.extend_from_slice(&((rgba.len() + mask_len) as u32).to_le_bytes()); // biSizeImage
+            data.extend_from_slice(&[0; 16]); // 分辨率、颜色数，都填 0
+            for y in (0..size).rev() {
+                for x in 0..size {
+                    let i = ((y * size + x) * 4) as usize;
+                    data.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]]);
+                }
+            }
+            // AND 掩码：32 位图标靠 alpha 透明，全 0 即可。
+            data.resize(40 + rgba.len() + mask_len, 0);
+            data
+        }
+
+        // 目录项在前，图像数据在后。尺寸从大到小排。
+        let images: Vec<Vec<u8>> = sizes.iter().map(|&s| image(s)).collect();
+        let mut file = Vec::new();
+        file.extend_from_slice(&[0, 0, 1, 0]); // 保留字段，类型 1 = 图标
+        file.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+        let mut offset = 6 + 16 * sizes.len();
+        for (size, image) in sizes.iter().zip(&images) {
+            // 宽高各占一个字节，256 记作 0。
+            let side = u8::from(*size != 256) * (*size as u8);
+            file.extend_from_slice(&[side, side, 0, 0]);
+            file.extend_from_slice(&1u16.to_le_bytes()); // 颜色平面
+            file.extend_from_slice(&32u16.to_le_bytes()); // 位深
+            file.extend_from_slice(&(image.len() as u32).to_le_bytes());
+            file.extend_from_slice(&(offset as u32).to_le_bytes());
+            offset += image.len();
+        }
+        for image in &images {
+            file.extend_from_slice(image);
+        }
+        std::fs::write(path, file).unwrap();
+    }
+
     fn write_bmp(path: &Path, snap: &Snapshot) -> std::io::Result<()> {
         let w = snap.width as usize;
         let h = snap.height as usize;
@@ -1659,7 +1716,7 @@ mod snapshot {
     }
 
     #[test]
-    #[ignore = "把界面渲染成图片到 target/snapshots，供开发时肉眼检查；README 的截图也来自这里"]
+    #[ignore = "把界面渲染成图片到 target/snapshots/（README 的截图来自这里），并生成 exe 的图标 resources/app.ico"]
     fn render_snapshots() {
         let out = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -1754,5 +1811,13 @@ mod snapshot {
         // 应用图标的原始像素（RGBA，512×512）：转成带透明的 PNG 用在 README 里。
         let icon = app_icon(IconState::Normal, 512);
         std::fs::write(out.join("icon.rgba"), icon.rgba()).unwrap();
+
+        // exe 的程序图标。构建时由 build.rs 嵌进可执行文件。
+        let resources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        write_ico(
+            &resources.join("app.ico"),
+            &[256, 128, 64, 48, 32, 24, 16],
+        );
     }
 }
